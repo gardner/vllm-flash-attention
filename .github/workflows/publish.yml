@@ -8,25 +8,26 @@
 name: Build wheels and deploy
 
 on:
-  create:
-    tags:
-      - v*
+  workflow_dispatch:
+    inputs:
+      release-version:
+        description: "Existing or new GitHub Release tag to publish to"
+        required: true
+        type: string
 
 jobs:
   setup_release:
     name: Create Release
     runs-on: ubuntu-latest
     outputs:
-      release-version: ${{ steps.extract_branch.outputs.branch }}
+      release-version: ${{ inputs.release-version }}
     steps:
-      - name: Get the tag version
-        id: extract_branch
-        run: echo "branch=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-        shell: bash
       - name: Create Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create ${{ steps.extract_branch.outputs.branch }} --repo $GITHUB_REPOSITORY --title ${{ steps.extract_branch.outputs.branch }} --generate-notes
+        run: |
+          gh release view "${{ inputs.release-version }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "${{ inputs.release-version }}" --repo "$GITHUB_REPOSITORY" --title "${{ inputs.release-version }}" --generate-notes
         shell: bash
 
   build_wheels:

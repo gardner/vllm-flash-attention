@@ -1,0 +1,172 @@
+name: GB10 flash-attn wheel
+
+on:
+  push:
+    tags:
+      - "gb10-v*"
+      - "gb10-flash-attn-v*"
+  workflow_dispatch:
+    inputs:
+      python-version:
+        description: "Python version for the wheel"
+        required: true
+        default: "3.13"
+        type: string
+      cuda-version:
+        description: "CUDA toolkit version"
+        required: true
+        default: "13.0.1"
+        type: string
+      torch-wheel-url:
+        description: "Optional direct URL to a prebuilt torch wheel, for example a GitHub Release asset"
+        required: false
+        default: ""
+        type: string
+      torch-spec:
+        description: "Torch requirement to install when torch-wheel-url is empty"
+        required: true
+        default: "torch --pre"
+        type: string
+      torch-index-url:
+        description: "Torch index URL to use when torch-wheel-url is empty"
+        required: true
+        default: "https://download.pytorch.org/whl/nightly/cu130"
+        type: string
+      release-tag:
+        description: "Optional GitHub Release tag for manual runs. Tag pushes use the pushed tag."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash -e -u -o pipefail {0}
+
+jobs:
+  build-wheel:
+    name: Build SM121A wheel
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 360
+    env:
+      FLASH_ATTN_CUDA_ARCHS: "121a"
+      FLASH_ATTN_NATIVE_CUDA_ARCHS_ONLY: "TRUE"
+      FLASH_ATTENTION_FORCE_BUILD: "TRUE"
+      FLASH_ATTENTION_FORCE_CXX11_ABI: "TRUE"
+      TORCH_CUDA_ARCH_LIST: "12.1a"
+      CMAKE_CUDA_ARCHITECTURES: "121a"
+      MAX_JOBS: "2"
+      NVCC_THREADS: "2"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Resolve inputs
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "GB10_RELEASE_TAG=${GITHUB_REF#refs/tags/}" >> "$GITHUB_ENV"
+            echo "GB10_PYTHON_VERSION=3.13" >> "$GITHUB_ENV"
+            echo "GB10_CUDA_VERSION=13.0.1" >> "$GITHUB_ENV"
+            echo "GB10_TORCH_WHEEL_URL=" >> "$GITHUB_ENV"
+            echo "GB10_TORCH_SPEC=torch --pre" >> "$GITHUB_ENV"
+            echo "GB10_TORCH_INDEX_URL=https://download.pytorch.org/whl/nightly/cu130" >> "$GITHUB_ENV"
+          else
+            echo "GB10_RELEASE_TAG=${{ inputs.release-tag }}" >> "$GITHUB_ENV"
+            echo "GB10_PYTHON_VERSION=${{ inputs.python-version }}" >> "$GITHUB_ENV"
+            echo "GB10_CUDA_VERSION=${{ inputs.cuda-version }}" >> "$GITHUB_ENV"
+            echo "GB10_TORCH_WHEEL_URL=${{ inputs.torch-wheel-url }}" >> "$GITHUB_ENV"
+            echo "GB10_TORCH_SPEC=${{ inputs.torch-spec }}" >> "$GITHUB_ENV"
+            echo "GB10_TORCH_INDEX_URL=${{ inputs.torch-index-url }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ github.event_name == 'workflow_dispatch' && inputs.python-version || '3.13' }}
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
+
+      - name: Install CUDA
+        uses: Jimver/cuda-toolkit@v0.2.30
+        with:
+          cuda: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda-version || '13.0.1' }}
+          method: network
+          linux-local-args: '["--toolkit"]'
+          sub-packages: '["nvcc", "cuobjdump"]'
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install setuptools==75.8.0 wheel ninja packaging
+
+          if [ -n "$GB10_TORCH_WHEEL_URL" ]; then
+            python -m pip install "$GB10_TORCH_WHEEL_URL"
+          else
+            python -m pip install $GB10_TORCH_SPEC --index-url "$GB10_TORCH_INDEX_URL"
+          fi
+
+          nvcc --version
+          python - <<'PY'
+          import torch
+          from torch.utils import cpp_extension
+
+          print("PyTorch:", torch.__version__)
+          print("CUDA:", torch.version.cuda)
+          print("CUDA_HOME:", cpp_extension.CUDA_HOME)
+          print("CXX11 ABI:", torch._C._GLIBCXX_USE_CXX11_ABI)
+          PY
+
+      - name: Build wheel
+        run: |
+          python setup.py bdist_wheel --dist-dir=dist
+          ls -lh dist
+
+      - name: Verify wheel contains only SM121A CUDA images
+        run: |
+          wheel="$(ls dist/*.whl | head -n1)"
+          tmp="$(mktemp -d)"
+          unzip -q "$wheel" -d "$tmp"
+
+          found_cuda=0
+          while IFS= read -r so_file; do
+            out="$(cuobjdump --list-elf "$so_file" 2>&1 || true)"
+            if ! grep -Eq "(sm|compute)_[0-9]+[a-z]?" <<<"$out"; then
+              continue
+            fi
+
+            found_cuda=1
+            tokens="$(grep -Eo "(sm|compute)_[0-9]+[a-z]?" <<<"$out" | sort -u)"
+            bad="$(grep -Ev "^(sm_121a|compute_121a)$" <<<"$tokens" || true)"
+            if [ -n "$bad" ]; then
+              echo "::error file=$so_file::unexpected CUDA images: $bad"
+              echo "$out"
+              exit 1
+            fi
+          done < <(find "$tmp" -name "*.so" -type f)
+
+          if [ "$found_cuda" -ne 1 ]; then
+            echo "::error::no CUDA device images found in $wheel"
+            exit 1
+          fi
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gb10-flash-attn-wheel
+          path: dist/*.whl
+
+      - name: Publish to GitHub Release
+        if: env.GB10_RELEASE_TAG != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$GB10_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$GB10_RELEASE_TAG" --title "$GB10_RELEASE_TAG" --notes "GB10/DGX Spark SM121A flash-attn wheel"
+          fi
+          gh release upload "$GB10_RELEASE_TAG" dist/*.whl --clobber

@@ -70,7 +70,7 @@ if IS_ROCM:
 NVCC_THREADS = os.getenv("NVCC_THREADS") or "4"
 
 @functools.lru_cache(maxsize=None)
-def cuda_archs() -> str:
+def cuda_archs() -> list[str]:
     return os.getenv("FLASH_ATTN_CUDA_ARCHS", "80;90;100;110;120").split(";")
 
 
@@ -103,10 +103,19 @@ def add_cuda_gencodes(cc_flag, archs, bare_metal_version):
     Adds -gencode flags based on nvcc capabilities:
       - sm_80/90 (regular)
       - sm_100/120 on CUDA >= 12.8
+      - sm_121a on CUDA >= 13.0 for GB10/DGX Spark
       - Use 100f on CUDA >= 12.9 (Blackwell family-specific)
       - Map requested 110 -> 101 if CUDA < 13.0 (Thor rename)
-      - Embed PTX for newest arch for forward compatibility
+      - Embed PTX for newest arch for forward compatibility, unless
+        FLASH_ATTN_NATIVE_CUDA_ARCHS_ONLY=TRUE
     """
+    native_only = os.getenv("FLASH_ATTN_NATIVE_CUDA_ARCHS_ONLY", "FALSE") == "TRUE"
+    archs = {
+        arch.strip().lower().removeprefix("sm_").removeprefix("compute_")
+        for arch in archs
+        if arch.strip()
+    }
+
     # Always-regular 80
     if "80" in archs:
         cc_flag += ["-gencode", "arch=compute_80,code=sm_80"]
@@ -131,7 +140,6 @@ def add_cuda_gencodes(cc_flag, archs, bare_metal_version):
             else:
                 cc_flag += ["-gencode", "arch=compute_120,code=sm_120"]
 
-
         # Thor rename: 12.9 uses sm_101; 13.0+ uses sm_110
         if "110" in archs:
             if bare_metal_version >= Version("13.0"):
@@ -142,9 +150,14 @@ def add_cuda_gencodes(cc_flag, archs, bare_metal_version):
                     cc_flag += ["-gencode", "arch=compute_101,code=sm_101"]
                 # else: no Thor support in older toolkits
 
+    if "121" in archs or "121a" in archs:
+        if bare_metal_version < Version("13.0"):
+            raise RuntimeError("SM121A/GB10 builds require CUDA 13.0 or newer.")
+        cc_flag += ["-gencode", "arch=compute_121a,code=sm_121a"]
+
     # PTX for newest requested arch (forward-compat)
-    numeric = [a for a in archs if a.isdigit()]
-    if numeric:
+    numeric = [a for a in archs if a.isdigit() and a != "121"]
+    if numeric and not native_only:
         newest = max(numeric, key=int)
         cc_flag += ["-gencode", f"arch=compute_{newest},code=compute_{newest}"]
 
