@@ -4,8 +4,14 @@ project(vllm_flash_attn LANGUAGES CXX CUDA)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(FA2_ENABLED ON)
-set(FA3_ENABLED ON)
+set(FA2_ENABLED ON CACHE BOOL "Build the vLLM FlashAttention 2 extension.")
+set(FA3_ENABLED ON CACHE BOOL "Build the vLLM FlashAttention 3 extension.")
+if(DEFINED ENV{VLLM_BUILD_FLASH_ATTN_FA3})
+    string(TOLOWER "$ENV{VLLM_BUILD_FLASH_ATTN_FA3}" _FA3_ENABLED_ENV)
+    if(_FA3_ENABLED_ENV MATCHES "^(0|false|no|off)$")
+        set(FA3_ENABLED OFF CACHE BOOL "Build the vLLM FlashAttention 3 extension." FORCE)
+    endif()
+endif()
 
 # CUDA by default, can be overridden by using -DVLLM_TARGET_DEVICE=... (used by setup.py)
 set(VLLM_TARGET_DEVICE "cuda" CACHE STRING "Target device backend for vLLM")
@@ -24,7 +30,7 @@ set(PYTHON_SUPPORTED_VERSIONS "3.9" "3.10" "3.11" "3.12" "3.13")
 # Supported NVIDIA architectures.
 set(CUDA_SUPPORTED_ARCHS "8.0;8.6;8.9;9.0")
 if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    list(APPEND CUDA_SUPPORTED_ARCHS "10.0" "11.0" "12.0")
+    list(APPEND CUDA_SUPPORTED_ARCHS "10.0" "11.0" "12.0" "12.1a")
 elseif(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
     list(APPEND CUDA_SUPPORTED_ARCHS "10.0" "10.1" "12.0")
 endif()
@@ -137,7 +143,7 @@ if (FA2_ENABLED)
 
     # For CUDA we set the architectures on a per file basis
     if (VLLM_GPU_LANG STREQUAL "CUDA")
-        cuda_archs_loose_intersection(FA2_ARCHS "8.0+PTX" "${CUDA_ARCHS}")
+        cuda_archs_loose_intersection(FA2_ARCHS "8.0+PTX;12.1a" "${CUDA_ARCHS}")
         message(STATUS "FA2_ARCHS: ${FA2_ARCHS}")
 
         set_gencode_flags_for_srcs(
@@ -267,45 +273,49 @@ if (FA3_ENABLED AND ${CMAKE_CUDA_COMPILER_VERSION} GREATER_EQUAL 12.0)
             CUDA_ARCHS "${FA3_ARCHS}")
     endif()
 
-    define_gpu_extension_target(
-        _vllm_fa3_C
-        DESTINATION vllm_flash_attn
-        LANGUAGE ${VLLM_GPU_LANG}
-        SOURCES
-            hopper/flash_fwd_combine.cu
-            hopper/flash_prepare_scheduler.cu
-            hopper/flash_api.cpp
-            hopper/flash_api_torch_lib.cpp
-            ${FA3_GEN_SRCS}
-        COMPILE_FLAGS ${VLLM_FA_GPU_FLAGS}
-        ARCHITECTURES "" # LucasW: this is ignored for cuda and set on a per-file basis
-        USE_SABI 3
-        WITH_SOABI)
+    if(FA3_ARCHS)
+        define_gpu_extension_target(
+            _vllm_fa3_C
+            DESTINATION vllm_flash_attn
+            LANGUAGE ${VLLM_GPU_LANG}
+            SOURCES
+                hopper/flash_fwd_combine.cu
+                hopper/flash_prepare_scheduler.cu
+                hopper/flash_api.cpp
+                hopper/flash_api_torch_lib.cpp
+                ${FA3_GEN_SRCS}
+            COMPILE_FLAGS ${VLLM_FA_GPU_FLAGS}
+            ARCHITECTURES "" # LucasW: this is ignored for cuda and set on a per-file basis
+            USE_SABI 3
+            WITH_SOABI)
 
-    target_include_directories(_vllm_fa3_C PRIVATE
-        hopper
-        csrc/common
-        csrc/cutlass/include)
+        target_include_directories(_vllm_fa3_C PRIVATE
+            hopper
+            csrc/common
+            csrc/cutlass/include)
 
-    # custom definitions
-    target_compile_definitions(_vllm_fa3_C PRIVATE
-        FLASHATTENTION_DISABLE_BACKWARD
-        FLASHATTENTION_DISABLE_DROPOUT
-        # FLASHATTENTION_DISABLE_ALIBI
-        # FLASHATTENTION_DISABLE_SOFTCAP
-        FLASHATTENTION_DISABLE_UNEVEN_K
-        # FLASHATTENTION_DISABLE_LOCAL
-        FLASHATTENTION_DISABLE_PYBIND
-        FLASHATTENTION_VARLEN_ONLY # Custom flag to save on binary size
-        FLASHATTENTION_PACKGQA_ONLY # Custom flag to save on binary size
-        FLASHATTENTION_DISABLE_CLUSTER # disabled for varlen in any case
-        FLASHATTENTION_DISABLE_SM8x
-        # FLASHATTENTION_DISABLE_HDIMDIFF64
-        # FLASHATTENTION_DISABLE_HDIMDIFF192
-        FLASHATTENTION_DISABLE_APPENDKV
-        CUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED
-        CUTLASS_ENABLE_GDC_FOR_SM90
-    )
+        # custom definitions
+        target_compile_definitions(_vllm_fa3_C PRIVATE
+            FLASHATTENTION_DISABLE_BACKWARD
+            FLASHATTENTION_DISABLE_DROPOUT
+            # FLASHATTENTION_DISABLE_ALIBI
+            # FLASHATTENTION_DISABLE_SOFTCAP
+            FLASHATTENTION_DISABLE_UNEVEN_K
+            # FLASHATTENTION_DISABLE_LOCAL
+            FLASHATTENTION_DISABLE_PYBIND
+            FLASHATTENTION_VARLEN_ONLY # Custom flag to save on binary size
+            FLASHATTENTION_PACKGQA_ONLY # Custom flag to save on binary size
+            FLASHATTENTION_DISABLE_CLUSTER # disabled for varlen in any case
+            FLASHATTENTION_DISABLE_SM8x
+            # FLASHATTENTION_DISABLE_HDIMDIFF64
+            # FLASHATTENTION_DISABLE_HDIMDIFF192
+            FLASHATTENTION_DISABLE_APPENDKV
+            CUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED
+            CUTLASS_ENABLE_GDC_FOR_SM90
+        )
+    else()
+        message(STATUS "FA3 is disabled because no compatible CUDA target architectures were found.")
+    endif()
 elseif(${CMAKE_CUDA_COMPILER_VERSION} VERSION_LESS 12.0)
     message(STATUS "FA3 is disabled because CUDA version is not 12.0 or later.")
 endif ()
