@@ -7,7 +7,7 @@ import ast
 import sysconfig
 from collections import namedtuple
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional, Set
 from shutil import which
 from packaging.version import Version, parse
 
@@ -65,6 +65,58 @@ def remove_prefix(text, prefix):
     if text.startswith(prefix):
         return text[len(prefix):]
     return text
+
+
+def _env_flag_enabled(name: str, default: bool = True) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.lower() not in {"0", "false", "no", "off"}
+
+
+def _normalize_cuda_arch(arch: str) -> Optional[str]:
+    arch = arch.strip()
+    if not arch:
+        return None
+    arch = arch.replace("+PTX", "").replace("-real", "").lower()
+    if arch.startswith("sm_"):
+        arch = arch[3:]
+    if arch.startswith("compute_"):
+        arch = arch[8:]
+    if re.fullmatch(r"\d+\.\d+[a-z]?", arch):
+        return arch
+    match = re.fullmatch(r"(\d)(\d)([a-z]?)", arch)
+    if match:
+        return f"{match.group(1)}.{match.group(2)}{match.group(3)}"
+    match = re.fullmatch(r"(\d{2})(\d)([a-z]?)", arch)
+    if match:
+        return f"{match.group(1)}.{match.group(2)}{match.group(3)}"
+    return arch
+
+
+def _cuda_arch_list_from_env() -> Optional[Set[str]]:
+    arch_list = os.getenv("CMAKE_CUDA_ARCHITECTURES") or os.getenv(
+        "TORCH_CUDA_ARCH_LIST")
+    if not arch_list:
+        return None
+
+    normalized = set()
+    for arch in re.split(r"[;,\s]+", arch_list):
+        normalized_arch = _normalize_cuda_arch(arch)
+        if normalized_arch:
+            normalized.add(normalized_arch)
+    return normalized
+
+
+def _should_build_fa3_extension() -> bool:
+    if not _env_flag_enabled("VLLM_BUILD_FLASH_ATTN_FA3"):
+        return False
+
+    requested_archs = _cuda_arch_list_from_env()
+    if requested_archs is None:
+        return True
+
+    return "9.0a" in requested_archs
 
 
 VLLM_TARGET_DEVICE = envs.VLLM_TARGET_DEVICE
@@ -288,7 +340,8 @@ def get_version() -> str:
 
 
 ext_modules.append(CMakeExtension(name="vllm_flash_attn._vllm_fa2_C"))
-ext_modules.append(CMakeExtension(name="vllm_flash_attn._vllm_fa3_C"))
+if _should_build_fa3_extension():
+    ext_modules.append(CMakeExtension(name="vllm_flash_attn._vllm_fa3_C"))
 
 setup(
     name="vllm-flash-attn",

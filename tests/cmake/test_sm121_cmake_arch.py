@@ -1,6 +1,8 @@
+import ast
 import re
 import subprocess
 from pathlib import Path
+from typing import Optional, Set
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -31,6 +33,30 @@ def _run_cmake_configure(script: str, tmp_path: Path) -> str:
         text=True,
     )
     return output_path.read_text().strip()
+
+
+def _load_setup_helpers():
+    wanted = {
+        "_env_flag_enabled",
+        "_normalize_cuda_arch",
+        "_cuda_arch_list_from_env",
+        "_should_build_fa3_extension",
+    }
+    setup_tree = ast.parse((REPO_ROOT / "setup.py").read_text())
+    helper_defs = [
+        node for node in setup_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    module = ast.Module(body=helper_defs, type_ignores=[])
+    ast.fix_missing_locations(module)
+    namespace = {
+        "os": __import__("os"),
+        "re": re,
+        "Optional": Optional,
+        "Set": Set,
+    }
+    exec(compile(module, str(REPO_ROOT / "setup.py"), "exec"), namespace)
+    return namespace
 
 
 def test_cuda13_supported_archs_include_native_sm121a():
@@ -74,3 +100,35 @@ file(WRITE "{tmp_path / "result.txt"}" "${{OPTS}}")
     assert _run_cmake_configure(script, tmp_path) == (
         "$<$<COMPILE_LANGUAGE:CUDA>:-gencode;arch=compute_121a,code=sm_121a>"
     )
+
+
+def test_setup_skips_fa3_when_sm121a_is_only_requested(monkeypatch):
+    monkeypatch.setenv("CMAKE_CUDA_ARCHITECTURES", "121a")
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "12.1a")
+    monkeypatch.delenv("VLLM_BUILD_FLASH_ATTN_FA3", raising=False)
+
+    helpers = _load_setup_helpers()
+
+    assert helpers["_cuda_arch_list_from_env"]() == {"12.1a"}
+    assert helpers["_should_build_fa3_extension"]() is False
+
+
+def test_setup_keeps_fa3_for_hopper_requested_arch(monkeypatch):
+    monkeypatch.delenv("CMAKE_CUDA_ARCHITECTURES", raising=False)
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "9.0a")
+    monkeypatch.delenv("VLLM_BUILD_FLASH_ATTN_FA3", raising=False)
+
+    helpers = _load_setup_helpers()
+
+    assert helpers["_cuda_arch_list_from_env"]() == {"9.0a"}
+    assert helpers["_should_build_fa3_extension"]() is True
+
+
+def test_setup_respects_fa3_env_opt_out(monkeypatch):
+    monkeypatch.delenv("CMAKE_CUDA_ARCHITECTURES", raising=False)
+    monkeypatch.delenv("TORCH_CUDA_ARCH_LIST", raising=False)
+    monkeypatch.setenv("VLLM_BUILD_FLASH_ATTN_FA3", "0")
+
+    helpers = _load_setup_helpers()
+
+    assert helpers["_should_build_fa3_extension"]() is False
